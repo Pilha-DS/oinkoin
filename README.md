@@ -105,3 +105,16 @@ Oinkoin is an independent open-source project and is not affiliated with any cry
 
 If you run the website locally or visit the hosted site, see the Safety & Scam Prevention page for more details.
 
+
+## Credits
+
+This repository is a fork of [Oinkoin](https://github.com/emavgl/oinkoin),
+maintained by [Pilha-DS](https://github.com/Pilha-DS). All credit for the
+original app, its design and its translations belongs to Emanuele (emavgl) and
+the contributors listed in [CONTRIBUTORS](CONTRIBUTORS).
+
+Changes made in this fork are kept small and separated from upstream commits, so
+the diff against [emavgl/oinkoin](https://github.com/emavgl/oinkoin) stays easy
+to review and to merge.
+
+Licensed under GPL-3.0, the same as upstream — see [LICENSE](LICENSE).
