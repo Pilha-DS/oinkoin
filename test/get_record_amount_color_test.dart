@@ -6,6 +6,7 @@ import 'package:piggybank/models/category.dart';
 import 'package:piggybank/models/record.dart';
 import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -47,7 +48,7 @@ void main() {
         record(value: -50, walletId: 1),
         Brightness.dark,
       );
-      expect(color, Colors.red.shade400);
+      expect(color, AtenaPalette.redDark);
     });
 
     test('colors a non-transfer positive record green', () {
@@ -55,7 +56,7 @@ void main() {
         record(value: 50, walletId: 1),
         Brightness.dark,
       );
-      expect(color, Colors.green.shade400);
+      expect(color, AtenaPalette.greenDark);
     });
 
     test(
@@ -89,7 +90,7 @@ void main() {
           ),
           Brightness.dark,
         );
-        expect(color, Colors.red.shade400);
+        expect(color, AtenaPalette.redDark);
       },
     );
 
@@ -106,7 +107,7 @@ void main() {
           ),
           Brightness.dark,
         );
-        expect(color, Colors.green.shade400);
+        expect(color, AtenaPalette.greenDark);
       },
     );
   });

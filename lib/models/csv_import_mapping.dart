@@ -1,3 +1,5 @@
+import 'package:piggybank/models/csv_import_profile.dart';
+
 /// Represents the user-configured mapping of CSV columns to Oinkoin record fields.
 ///
 /// Each field holds the CSV column header name (or null if unmapped).
@@ -10,6 +12,21 @@ class CsvImportMapping {
   String? tagsColumn;
   String? walletColumn;
 
+  /// Column holding a transaction id shared by the two lines of the same
+  /// movement (e.g. Nubank's `Identificador`). Used to merge the credit-card
+  /// top-up pair instead of importing the money twice.
+  String? externalIdColumn;
+
+  /// How the file means its amounts. See [CsvStatementProfile].
+  CsvStatementProfile profile;
+
+  /// Wallet that holds credit card charges. Created on demand when an invoice
+  /// is imported.
+  String cardWalletName;
+
+  /// Wallet that holds investments/caixinhas. Created on demand.
+  String investmentWalletName;
+
   CsvImportMapping({
     this.titleColumn,
     this.valueColumn,
@@ -18,7 +35,14 @@ class CsvImportMapping {
     this.descriptionColumn,
     this.tagsColumn,
     this.walletColumn,
+    this.externalIdColumn,
+    this.profile = CsvStatementProfile.generic,
+    this.cardWalletName = defaultCardWalletName,
+    this.investmentWalletName = defaultInvestmentWalletName,
   });
+
+  static const String defaultCardWalletName = 'cartoes';
+  static const String defaultInvestmentWalletName = 'Caixinha RDB';
 
   /// All column-to-field entries as a map, keyed by field name.
   Map<String, String?> get asFieldMap => {
@@ -29,6 +53,7 @@ class CsvImportMapping {
         'description': descriptionColumn,
         'tags': tagsColumn,
         'wallet': walletColumn,
+        'external_id': externalIdColumn,
       };
 
   /// Returns the mapped column for a field name, or null.
@@ -58,12 +83,22 @@ class CsvImportMapping {
       case 'wallet':
         walletColumn = column;
         break;
+      case 'external_id':
+        externalIdColumn = column;
+        break;
     }
   }
 
-  /// Whether the minimum required fields (value + datetime + category) are mapped.
+  /// Whether the category column is required. Statement/invoice profiles
+  /// derive categories from the transaction text, so the column is optional
+  /// there.
+  bool get requiresCategoryColumn => !profile.derivesCategories;
+
+  /// Whether the minimum required fields are mapped.
   bool get hasMinimumMapping =>
-      valueColumn != null && datetimeColumn != null && categoryColumn != null;
+      valueColumn != null &&
+      datetimeColumn != null &&
+      (categoryColumn != null || !requiresCategoryColumn);
 
   /// Field keys in display order.
   static const List<String> fieldOrder = [
@@ -74,6 +109,7 @@ class CsvImportMapping {
     'description',
     'tags',
     'wallet',
+    'external_id',
   ];
 
   /// Human-readable names for each field.
@@ -85,6 +121,7 @@ class CsvImportMapping {
     'description': 'Description',
     'tags': 'Tags',
     'wallet': 'Wallet',
+    'external_id': 'Transaction ID',
   };
 
   /// Whether every field is unmapped.
@@ -95,9 +132,15 @@ class CsvImportMapping {
       categoryColumn == null &&
       descriptionColumn == null &&
       tagsColumn == null &&
-      walletColumn == null;
+      walletColumn == null &&
+      externalIdColumn == null;
 
-  Map<String, dynamic> toJson() => asFieldMap;
+  Map<String, dynamic> toJson() => {
+        ...asFieldMap,
+        'profile': profile.name,
+        'card_wallet': cardWalletName,
+        'investment_wallet': investmentWalletName,
+      };
 
   factory CsvImportMapping.fromJson(Map<String, dynamic> json) {
     return CsvImportMapping(
@@ -108,9 +151,19 @@ class CsvImportMapping {
       descriptionColumn: json['description'] as String?,
       tagsColumn: json['tags'] as String?,
       walletColumn: json['wallet'] as String?,
+      externalIdColumn: json['external_id'] as String?,
+      profile: CsvStatementProfile.values.firstWhere(
+        (p) => p.name == json['profile'],
+        orElse: () => CsvStatementProfile.generic,
+      ),
+      cardWalletName:
+          json['card_wallet'] as String? ?? defaultCardWalletName,
+      investmentWalletName:
+          json['investment_wallet'] as String? ?? defaultInvestmentWalletName,
     );
   }
 
   @override
-  String toString() => 'CsvImportMapping($asFieldMap)';
+  String toString() =>
+      'CsvImportMapping(${asFieldMap}, profile: ${profile.name})';
 }

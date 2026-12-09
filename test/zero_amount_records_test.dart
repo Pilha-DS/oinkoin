@@ -13,6 +13,7 @@ import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
 import 'package:piggybank/statistics/statistics-models.dart';
 import 'package:piggybank/statistics/statistics-utils.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
@@ -55,8 +56,8 @@ void main() {
     });
 
     test('non-zero keeps green/red by sign', () {
-      expect(getAmountColor(10, Brightness.light), Colors.green.shade700);
-      expect(getAmountColor(-10, Brightness.light), Colors.red.shade700);
+      expect(getAmountColor(10, Brightness.light), AtenaPalette.greenLight);
+      expect(getAmountColor(-10, Brightness.light), AtenaPalette.redLight);
     });
 
     test('a zero-amount record is neutral via getRecordAmountColor', () {

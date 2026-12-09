@@ -8,6 +8,7 @@ import 'package:piggybank/models/wallet.dart';
 import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/statistics/statistics-models.dart';
 import 'package:piggybank/statistics/statistics-summary-card.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 
@@ -73,9 +74,9 @@ void main() {
 
     // Category rows: abs amount with percentage, colored by sign
     // (expenses red, income green).
-    expectColored(tester, '100.00 (100.00%)', Colors.red.shade700,
+    expectColored(tester, '100.00 (100.00%)', AtenaPalette.redLight,
         'Expense category row must be colorized red');
-    expectColored(tester, '50.00 (100.00%)', Colors.green.shade700,
+    expectColored(tester, '50.00 (100.00%)', AtenaPalette.greenLight,
         'Income category row must be colorized green');
   });
 
@@ -90,9 +91,9 @@ void main() {
         records: records, groupByType: GroupByType.tag);
 
     // Total magnitude 150: home = 66.67%, work = 33.33%.
-    expectColored(tester, '100.00 (66.67%)', Colors.red.shade700,
+    expectColored(tester, '100.00 (66.67%)', AtenaPalette.redLight,
         'Expense tag row must be colorized red');
-    expectColored(tester, '50.00 (33.33%)', Colors.green.shade700,
+    expectColored(tester, '50.00 (33.33%)', AtenaPalette.greenLight,
         'Income tag row must be colorized green');
   });
 
@@ -112,9 +113,9 @@ void main() {
         walletMap: walletMap);
 
     // Total magnitude 150: Main = 66.67%, Savings = 33.33%.
-    expectColored(tester, '100.00 (66.67%)', Colors.red.shade700,
+    expectColored(tester, '100.00 (66.67%)', AtenaPalette.redLight,
         'Expense wallet row must be colorized red');
-    expectColored(tester, '50.00 (33.33%)', Colors.green.shade700,
+    expectColored(tester, '50.00 (33.33%)', AtenaPalette.greenLight,
         'Income wallet row must be colorized green');
   });
 }

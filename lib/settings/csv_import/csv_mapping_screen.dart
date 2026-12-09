@@ -5,11 +5,13 @@ import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:piggybank/i18n.dart';
 import 'package:piggybank/models/csv_import_mapping.dart';
+import 'package:piggybank/models/csv_import_profile.dart';
 import 'package:piggybank/models/record.dart' as models;
 import 'package:piggybank/premium/splash-screen.dart';
 import 'package:piggybank/premium/util-widgets.dart';
 import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/services/csv_import_service.dart';
+import 'package:piggybank/services/csv_statement_classifier.dart';
 import 'package:piggybank/settings/csv_import/csv_import_summary_screen.dart';
 
 /// Second screen of the CSV import flow.
@@ -85,7 +87,10 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       Future.delayed(Duration.zero, () => _parseBatches(end));
     } else {
       _parsableRowIndices = _computeParsableRowIndices();
-      setState(() => _progress = 1);
+      setState(() {
+        _progress = 1;
+        _preview = _buildPreviewFromCache();
+      });
     }
   }
 
@@ -116,7 +121,13 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
     if (_parsableRowIndices.isEmpty) return null;
     final rowIdx =
         _parsableRowIndices[index.clamp(0, _parsableRowIndices.length - 1)];
-    return CsvImportService.rowToRecord(widget.rows[rowIdx], _mapping);
+    final row = widget.rows[rowIdx];
+    // A row can be parseable yet deliberately discarded by the profile (the
+    // invoice's own payment line, for instance). Show no record for those.
+    final usable = CsvImportService.planMovements([row], _mapping)
+        .where((m) => m.kind != CsvMovementKind.ignored);
+    if (usable.isEmpty) return null;
+    return CsvImportService.buildRecordFromMovement(usable.first);
   }
 
   void _nextSample() {
@@ -131,7 +142,7 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       _mapping.setColumn(field, column);
       _parsableRowIndices = _computeParsableRowIndices();
       _sampleIndex = 0;
-      _preview = null; // invalidate — will be recomputed on Continue
+      _preview = _buildPreviewFromCache();
     });
   }
 
@@ -144,10 +155,12 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
     final walletCol = _mapping.walletColumn;
 
     int parsable = 0;
+    int ignored = 0;
     int unparseable = 0;
     final categories = <String>{};
     final tags = <String>{};
     final wallets = <String>{};
+    final kindCounts = <CsvMovementKind, int>{};
     int? earliestMs;
     int? latestMs;
 
@@ -159,10 +172,26 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       final dateMs = dateValues != null ? dateValues[i] : null;
 
       if (value != null && dateMs != null) {
+        final kind = CsvStatementClassifier.classify(
+          text: _rowText(row),
+          amount: value,
+          profile: _mapping.profile,
+        );
+        kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+        if (kind == CsvMovementKind.ignored) {
+          ignored++;
+          continue;
+        }
+
         parsable++;
 
-        final cat =
-            catCol != null ? (row[catCol] ?? 'Uncategorized') : 'Uncategorized';
+        final cat = catCol != null
+            ? (row[catCol] ?? 'Uncategorized')
+            : (_mapping.profile.derivesCategories
+                ? (kind == CsvMovementKind.expense
+                    ? 'Expenses'.i18n
+                    : 'Income'.i18n)
+                : 'Uncategorized');
         categories.add(cat);
 
         if (earliestMs == null || dateMs < earliestMs) earliestMs = dateMs;
@@ -184,6 +213,9 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
             wallets.add(w.trim());
           }
         }
+        if (_mapping.profile != CsvStatementProfile.generic) {
+          wallets.addAll(_walletsForKind(kind));
+        }
       } else {
         unparseable++;
       }
@@ -191,12 +223,16 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
 
     final warnings = <String>[];
     if (!_mapping.hasMinimumMapping) {
-      warnings.add(
-          'Amount and Date/Time columns must be mapped for records to be imported.');
-    }
-    if (unparseable > 0) {
+      warnings.add(_mapping.profile.derivesCategories
+          ? 'Amount and Date/Time columns must be mapped for records to be imported.'
+          : 'Amount, Category, and Date/Time columns must be mapped for records to be imported.');
+    }    if (unparseable > 0) {
       warnings
           .add('$unparseable row(s) could not be parsed and will be skipped.');
+    }
+    if (ignored > 0) {
+      warnings.add(
+          '$ignored row(s) will be skipped to avoid counting the same money twice.');
     }
     if (parsable == 0) {
       warnings.add('No records can be imported with the current mapping.');
@@ -215,7 +251,37 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
           ? DateTime.fromMillisecondsSinceEpoch(latestMs, isUtc: true)
           : null,
       warnings: warnings,
+      kindCounts: kindCounts,
     );
+  }
+
+  /// Text the classifier reads: the title and description columns joined.
+  String _rowText(Map<String, String> row) {
+    final parts = <String>[];
+    for (final column in [
+      _mapping.titleColumn,
+      _mapping.descriptionColumn,
+    ]) {
+      final value = column == null ? null : row[column]?.trim();
+      if (value != null && value.isNotEmpty) parts.add(value);
+    }
+    return parts.join(' ');
+  }
+
+  /// Wallets a movement kind touches, so the summary can list them.
+  List<String> _walletsForKind(CsvMovementKind kind) {
+    switch (kind) {
+      case CsvMovementKind.investment:
+        return [_mapping.investmentWalletName];
+      case CsvMovementKind.redemption:
+        return [_mapping.investmentWalletName];
+      case CsvMovementKind.cardPayment:
+      case CsvMovementKind.expense
+          when _mapping.profile == CsvStatementProfile.cardInvoice:
+        return [_mapping.cardWalletName];
+      default:
+        return const [];
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -385,8 +451,10 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Please map the Amount, Category, and Date/Time columns to continue.'
-                .i18n,
+            _mapping.profile.derivesCategories
+                ? 'Please map the Amount and Date/Time columns to continue.'.i18n
+                : 'Please map the Amount, Category, and Date/Time columns to continue.'
+                    .i18n,
           ),
           behavior: SnackBarBehavior.floating,
         ),
@@ -394,8 +462,10 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       return;
     }
 
-    // Compute preview from cache (fast — no re-parsing).
-    _preview = _buildPreviewFromCache();
+    // Authoritative preview: it applies the statement/invoice rules (merged
+    // credit top-ups, ignored lines, derived categories). The cache-based
+    // preview above is only a fast approximation for the live warnings.
+    _preview = CsvImportService.buildPreview(widget.rows, _mapping);
 
     Navigator.pushReplacement(
       context,
@@ -457,6 +527,10 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        // Statement type / profile
+                        _buildProfileCard(theme),
+                        const SizedBox(height: 12),
+
                         // Info banner
                         _buildInfoBanner(theme),
                         const SizedBox(height: 16),
@@ -486,6 +560,126 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
               ],
             ),
     );
+  }
+
+  /// Lets the user pick how the file means its amounts and which wallets the
+  /// transfers go to. The detected profile is preselected.
+  Widget _buildProfileCard(ThemeData theme) {
+    final detected = CsvStatementProfile.detect(widget.headers);
+    final profile = _mapping.profile;
+
+    return Card(
+      elevation: 0,
+      color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.35),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.account_balance,
+                    size: 18, color: theme.colorScheme.primary),
+                const SizedBox(width: 8),
+                Text(
+                  'Statement type'.i18n,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            DropdownButtonFormField<CsvStatementProfile>(
+              initialValue: profile,
+              isDense: true,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                contentPadding:
+                    EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              ),
+              items: CsvStatementProfile.values
+                  .map((p) => DropdownMenuItem<CsvStatementProfile>(
+                        value: p,
+                        child: Text(_profileLabel(p)),
+                      ))
+                  .toList(),
+              onChanged: (value) {
+                if (value != null) _onProfileChanged(value);
+              },
+            ),
+            const SizedBox(height: 4),
+            Text(
+              profile == detected
+                  ? 'Detected from the file columns.'.i18n
+                  : 'Type selected manually.'.i18n,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurface.withValues(alpha: 0.6),
+              ),
+            ),
+            if (profile == CsvStatementProfile.cardInvoice) ...[
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: _mapping.cardWalletName,
+                decoration: InputDecoration(
+                  labelText: 'Card wallet'.i18n,
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onChanged: (value) {
+                  _mapping.cardWalletName = value.trim().isEmpty
+                      ? CsvImportMapping.defaultCardWalletName
+                      : value.trim();
+                },
+              ),
+            ],
+            if (profile == CsvStatementProfile.bankStatement) ...[
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: _mapping.investmentWalletName,
+                decoration: InputDecoration(
+                  labelText: 'Investment wallet'.i18n,
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                ),
+                onChanged: (value) {
+                  _mapping.investmentWalletName = value.trim().isEmpty
+                      ? CsvImportMapping.defaultInvestmentWalletName
+                      : value.trim();
+                },
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Investments and card bill payments become transfers, so they do not count as expenses.'
+                    .i18n,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.6),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _profileLabel(CsvStatementProfile profile) {
+    switch (profile) {
+      case CsvStatementProfile.generic:
+        return 'Spreadsheet / other'.i18n;
+      case CsvStatementProfile.bankStatement:
+        return 'Bank statement'.i18n;
+      case CsvStatementProfile.cardInvoice:
+        return 'Credit card invoice'.i18n;
+    }
+  }
+
+  void _onProfileChanged(CsvStatementProfile profile) {
+    setState(() {
+      _mapping.profile = profile;
+      _sampleIndex = 0;
+      _preview = _buildPreviewFromCache();
+    });
   }
 
   Widget _buildInfoBanner(ThemeData theme) {
@@ -651,8 +845,11 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Amount, Category, and Date/Time columns are required. No records will be imported without them.'
-                  .i18n,
+              _mapping.profile.derivesCategories
+                  ? 'Amount and Date/Time columns are required. No records will be imported without them.'
+                      .i18n
+                  : 'Amount, Category, and Date/Time columns are required. No records will be imported without them.'
+                      .i18n,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: theme.colorScheme.onErrorContainer,
               ),
@@ -822,9 +1019,7 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
       CsvImportMapping.fieldLabels['title']!: _mapped('title', record.title),
       CsvImportMapping.fieldLabels['value']!: formatMoney(record.value),
       CsvImportMapping.fieldLabels['datetime']!: formatDate(record.utcDateTime?.millisecondsSinceEpoch),
-      CsvImportMapping.fieldLabels['category_name']!: _mapping.columnFor('category_name') != null
-          ? (record.category?.name ?? '')
-          : '—',
+      CsvImportMapping.fieldLabels['category_name']!: _categoryPreview(record),
       CsvImportMapping.fieldLabels['description']!: _mapped('description', record.description),
       CsvImportMapping.fieldLabels['tags']!: _mapped(
           'tags',
@@ -833,6 +1028,17 @@ class _CsvMappingScreenState extends State<CsvMappingScreen> {
               : ''),
       CsvImportMapping.fieldLabels['wallet']!: _walletValue(),
     };
+  }
+
+  /// Category shown in the live preview: the mapped column when there is one,
+  /// otherwise the category derived from the statement/invoice rules.
+  String _categoryPreview(dynamic record) {
+    final name = record.category?.name as String?;
+    if (name != null && name.isNotEmpty) return name;
+    if (_mapping.profile.derivesCategories) {
+      return record.transferWalletId != null ? 'Transfer'.i18n : '—';
+    }
+    return _mapping.columnFor('category_name') != null ? '' : '—';
   }
 
   Widget _buildBottomBar(ThemeData theme) {

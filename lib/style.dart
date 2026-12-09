@@ -5,6 +5,7 @@ import 'package:piggybank/services/locale-service.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
 import 'package:piggybank/settings/constants/preferences-options.dart';
 import 'package:piggybank/settings/preferences-utils.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:system_theme/system_theme.dart';
 
@@ -43,7 +44,10 @@ class MaterialThemeInstance {
   static ThemeData? darkTheme;
   static ThemeData? currentTheme;
   static ThemeMode? themeMode;
-  static Color defaultSeedColor = Color.fromARGB(255, 255, 214, 91);
+
+  /// The Atena amber. Used as the default accent and as the fallback when the
+  /// system accent cannot be read.
+  static const Color defaultSeedColor = AtenaPalette.amber;
 
   /// The stored theme style index counts [ThemeMode] entries plus the black
   /// variant, so it cannot index [ThemeMode.values] directly. "Black" is a
@@ -80,9 +84,10 @@ class MaterialThemeInstance {
   }
 
   static getDefaultColorScheme(Brightness brightness) {
-    ColorScheme defaultColorScheme = ColorScheme.fromSeed(
-        seedColor: defaultSeedColor, brightness: brightness);
-    return defaultColorScheme;
+    // The Atena scheme: amber accent over the ink black / paper white base.
+    // "System" and "Monthly Image" colors are the opt-in alternatives that
+    // keep deriving their accent from the source the user picked.
+    return AtenaPalette.colorScheme(brightness);
   }
 
   static Future<ColorScheme> getColorScheme(Brightness brightness) async {
@@ -143,6 +148,24 @@ class MaterialThemeInstance {
       useMaterial3: true,
       brightness: brightness,
       fontFamilyFallback: getFontFamilyFallbackForLocale(locale),
+      // Atena rule: the primary action is a solid amber fill with dark text.
+      // Material 3 would paint the FAB with primaryContainer (a soft wash),
+      // which does not read as the one amber highlight of the screen.
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: colorScheme.primary,
+        foregroundColor: colorScheme.onPrimary,
+      ),
+      // Selected tab: amber icon/soft fill; unselected stays neutral.
+      navigationBarTheme: NavigationBarThemeData(
+        indicatorColor: colorScheme.primaryContainer,
+        iconTheme: WidgetStateProperty.resolveWith<IconThemeData?>((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(
+            color:
+                selected ? colorScheme.primary : colorScheme.onSurfaceVariant,
+          );
+        }),
+      ),
     );
   }
 

@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:piggybank/helpers/records-utility-functions.dart';
 import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -50,8 +51,8 @@ void main() {
         // Neither line should be colored red/green; the secondary line
         // falls back to the same muted color used when colorization is
         // disabled entirely, not a sign-based red.
-        expect(colors[1], isNot(equals(Colors.red.shade400)));
-        expect(colors[1], isNot(equals(Colors.green.shade700)));
+        expect(colors[1], isNot(equals(AtenaPalette.redDark)));
+        expect(colors[1], isNot(equals(AtenaPalette.greenDark)));
       },
     );
 
@@ -68,7 +69,7 @@ void main() {
 
         final colors = await _pumpAndGetTextColors(tester, widget);
         expect(colors.length, 2);
-        expect(colors[1], equals(Colors.red.shade400),
+        expect(colors[1], equals(AtenaPalette.redDark),
             reason: 'a negative, non-transfer amount should color red');
       },
     );
@@ -85,7 +86,7 @@ void main() {
         );
 
         final colors = await _pumpAndGetTextColors(tester, widget);
-        expect(colors[1], isNot(equals(Colors.green.shade700)));
+        expect(colors[1], isNot(equals(AtenaPalette.greenDark)));
       },
     );
 
@@ -100,13 +101,13 @@ void main() {
         final widget = buildAmountWithCurrencyWidget(
           -100.0,
           'USD',
-          mainStyle: TextStyle(fontSize: 18, color: Colors.red.shade400),
+          mainStyle: TextStyle(fontSize: 18, color: AtenaPalette.redDark),
           brightness: Brightness.dark,
           neutralColor: false,
         );
 
         final colors = await _pumpAndGetTextColors(tester, widget);
-        expect(colors, [Colors.red.shade400, Colors.red.shade400]);
+        expect(colors, [AtenaPalette.redDark, AtenaPalette.redDark]);
       },
     );
 
@@ -117,13 +118,13 @@ void main() {
         final widget = buildAmountWithCurrencyWidget(
           100.0,
           'USD',
-          mainStyle: TextStyle(fontSize: 18, color: Colors.green.shade400),
+          mainStyle: TextStyle(fontSize: 18, color: AtenaPalette.greenDark),
           brightness: Brightness.dark,
           neutralColor: false,
         );
 
         final colors = await _pumpAndGetTextColors(tester, widget);
-        expect(colors, [Colors.green.shade400, Colors.green.shade400]);
+        expect(colors, [AtenaPalette.greenDark, AtenaPalette.greenDark]);
       },
     );
   });

@@ -503,12 +503,20 @@ class ShellState extends State<Shell> {
                     labelBehavior:
                         NavigationDestinationLabelBehavior.alwaysShow,
                     // One point smaller than labelSmall (11sp) for extra
-                    // margin so longer localized labels don't wrap.
-                    labelTextStyle: WidgetStatePropertyAll<TextStyle?>(
-                      Theme.of(context).textTheme.labelSmall?.copyWith(
-                        fontSize: 10,
-                      ),
-                    ),
+                    // margin so longer localized labels don't wrap. The
+                    // selected label follows the amber of its icon.
+                    labelTextStyle:
+                        WidgetStateProperty.resolveWith<TextStyle?>((states) {
+                      final theme = Theme.of(context);
+                      final base =
+                          theme.textTheme.labelSmall?.copyWith(fontSize: 10);
+                      final selected = states.contains(WidgetState.selected);
+                      return base?.copyWith(
+                        color: selected
+                            ? theme.colorScheme.primary
+                            : theme.colorScheme.onSurfaceVariant,
+                      );
+                    }),
                     onDestinationSelected: (int visualIndex) async {
                       setState(() {
                         _currentIndex = _logicalIndex(

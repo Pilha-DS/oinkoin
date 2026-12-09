@@ -20,6 +20,7 @@ import 'package:piggybank/settings/constants/overview-time-interval.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
 import 'package:piggybank/settings/currencies-page.dart';
 import 'package:piggybank/settings/preferences-utils.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 
 import 'banner-image-service.dart';
 import 'datetime-utility-functions.dart';
@@ -991,12 +992,10 @@ bool _colorizeEnabled() {
       prefs, PreferencesKeys.colorizeAmounts)!;
 }
 
-Color _greenShade(Brightness brightness) => brightness == Brightness.dark
-    ? Colors.green.shade400
-    : Colors.green.shade700;
+Color _greenShade(Brightness brightness) =>
+    AtenaPalette.greenFor(brightness);
 
-Color _redShade(Brightness brightness) =>
-    brightness == Brightness.dark ? Colors.red.shade400 : Colors.red.shade700;
+Color _redShade(Brightness brightness) => AtenaPalette.redFor(brightness);
 
 /// Returns the color used to display [amount], based on its sign: green when
 /// positive, red when negative. Zero is neutral (null) - it is neither income

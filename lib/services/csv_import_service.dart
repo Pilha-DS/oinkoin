@@ -1,12 +1,13 @@
-import 'dart:math';
-
 import 'package:csv/csv.dart';
+import 'package:piggybank/i18n.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'package:piggybank/models/category.dart';
 import 'package:piggybank/models/category-type.dart';
 import 'package:piggybank/models/csv_import_mapping.dart';
+import 'package:piggybank/models/csv_import_profile.dart';
 import 'package:piggybank/models/record.dart';
 import 'package:piggybank/models/wallet.dart';
+import 'package:piggybank/services/csv_statement_classifier.dart';
 import 'package:piggybank/services/database/database-interface.dart';
 import 'package:piggybank/services/database/exceptions.dart';
 import 'package:piggybank/services/logger.dart';
@@ -43,6 +44,10 @@ class CsvImportPreview {
   final DateTime? latestDate;
   final List<String> warnings;
 
+  /// How many lines of each kind the file holds. Empty for a generic
+  /// spreadsheet, where every line is just an expense or an income.
+  final Map<CsvMovementKind, int> kindCounts;
+
   const CsvImportPreview({
     this.sampleRecord,
     this.sampleCsvRow,
@@ -54,8 +59,59 @@ class CsvImportPreview {
     this.earliestDate,
     this.latestDate,
     this.warnings = const [],
+    this.kindCounts = const {},
   });
 }
+
+/// A single CSV line after interpretation: what the movement means and where
+/// the money goes.
+class CsvPlannedMovement {
+  /// Meaning of the line (expense, income, investment transfer...).
+  final CsvMovementKind kind;
+
+  /// Absolute amount as written in the file.
+  final double amount;
+
+  final int dateMs;
+  final String title;
+  final String? description;
+
+  /// Category name for expense/income lines. Null for transfers, which are
+  /// not expenses and do not belong to a category.
+  final String? categoryName;
+
+  /// Wallet the money leaves (transfers) or where the record lives (plain
+  /// lines). Null means the profile's default wallet.
+  final String? sourceWalletName;
+
+  /// Wallet the money arrives in, for transfers only.
+  final String? destinationWalletName;
+
+  final Set<String> tags;
+
+  const CsvPlannedMovement({
+    required this.kind,
+    required this.amount,
+    required this.dateMs,
+    required this.title,
+    this.description,
+    this.categoryName,
+    this.sourceWalletName,
+    this.destinationWalletName,
+    this.tags = const {},
+  });
+
+  bool get isTransfer => kind.isTransfer;
+
+  /// Signed value of a plain record: expenses are negative, income positive.
+  double get signedAmount =>
+      kind == CsvMovementKind.expense ? -amount.abs() : amount.abs();
+
+  CategoryType get categoryType => kind == CsvMovementKind.expense
+      ? CategoryType.expense
+      : CategoryType.income;
+}
+
 
 /// Result of parsing a CSV string.
 class CsvParseResult {
@@ -200,24 +256,52 @@ class CsvImportService {
       return null;
     }
 
+    final profile = CsvStatementProfile.detect(headers);
     final mapping = CsvImportMapping(
-      titleColumn: findExact(['title', 'name']),
-      valueColumn: findContaining(['money', 'amount', 'value']),
-      datetimeColumn: findContaining(['date', 'time', 'timestamp']),
+      titleColumn: findExact([
+        'title',
+        'name',
+        'descricao',
+        'histórico',
+        'historico',
+        'lançamento',
+        'lancamento',
+      ]),
+      valueColumn: findContaining(['money', 'amount', 'value', 'valor']),
+      datetimeColumn: findContaining(['date', 'time', 'timestamp', 'data']),
       categoryColumn: findExact(['category', 'categoria']),
-      descriptionColumn: findContaining(['description', 'note', 'memo']),
+      descriptionColumn: findContaining([
+        'description',
+        'note',
+        'memo',
+        'descri',
+        'historico',
+        'histórico',
+        'lancamento',
+      ]),
       tagsColumn: findContaining(['tags', 'tag', 'labels']),
-      walletColumn: findContaining(['wallet', 'account']),
+      walletColumn: findContaining(['wallet', 'account', 'carteira']),
+      externalIdColumn: findExact([
+        'identificador',
+        'id',
+        'transaction id',
+        'transaction_id',
+        'id da transação',
+        'id transacao',
+      ]),
+      profile: profile,
     );
     _logger.info(
       'Auto-mapped columns: '
+      'profile=${profile.name} '
       'title=${mapping.titleColumn ?? "<none>"} '
       'value=${mapping.valueColumn ?? "<none>"} '
       'datetime=${mapping.datetimeColumn ?? "<none>"} '
       'category=${mapping.categoryColumn ?? "<none>"} '
       'description=${mapping.descriptionColumn ?? "<none>"} '
       'tags=${mapping.tagsColumn ?? "<none>"} '
-      'wallet=${mapping.walletColumn ?? "<none>"}',
+      'wallet=${mapping.walletColumn ?? "<none>"} '
+      'externalId=${mapping.externalIdColumn ?? "<none>"}',
     );
     return mapping;
   }
@@ -480,6 +564,209 @@ class CsvImportService {
   }
 
   // ---------------------------------------------------------------------------
+  // Planning — turn rows into interpreted movements
+  // ---------------------------------------------------------------------------
+
+  /// Interprets every parseable row: which kind of movement it is, its
+  /// category and which wallets it touches.
+  ///
+  /// Rows that cannot be parsed are dropped, so `rows.length - result.length`
+  /// is the number of unusable rows. Lines the profile explicitly discards
+  /// (like the invoice's own payment) are kept with
+  /// [CsvMovementKind.ignored] so the summary can report them.
+  static List<CsvPlannedMovement> planMovements(
+    List<Map<String, String>> rows,
+    CsvImportMapping mapping,
+  ) {
+    final entries = <_PlannedEntry>[];
+
+    for (int i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final value = parseMoney(row[mapping.valueColumn]);
+      final dateMs = parseToMs(row[mapping.datetimeColumn]);
+      if (value == null || dateMs == null) {
+        _logger.debug('Row $i: dropped (value=$value, date=$dateMs)');
+        continue;
+      }
+
+      final text = _transactionText(row, mapping);
+      final kind = CsvStatementClassifier.classify(
+        text: text,
+        amount: value,
+        profile: mapping.profile,
+      );
+      entries.add(_PlannedEntry(
+        row: row,
+        rowIndex: i,
+        value: value,
+        dateMs: dateMs,
+        text: text,
+        kind: kind,
+      ));
+    }
+
+    _mergeCreditTopUpPairs(entries, mapping);
+
+    final movements = <CsvPlannedMovement>[];
+    for (final entry in entries) {
+      if (entry.kind == CsvMovementKind.ignored) {
+        movements.add(CsvPlannedMovement(
+          kind: CsvMovementKind.ignored,
+          amount: entry.value.abs(),
+          dateMs: entry.dateMs,
+          title: entry.title(mapping),
+          description: entry.description(mapping),
+        ));
+        continue;
+      }
+      movements.add(_buildMovement(entry, mapping));
+    }
+
+    _logger.info(
+      'Planned ${movements.where((m) => m.kind != CsvMovementKind.ignored).length} '
+      'movements (${movements.length - movements.where((m) => m.kind != CsvMovementKind.ignored).length} ignored) '
+      'from ${rows.length} rows',
+    );
+    return movements;
+  }
+
+  /// Nubank splits "Pix on credit" into two lines sharing one transaction id:
+  /// a positive "Valor adicionado na conta por cartão de crédito" and the
+  /// negative Pix that spends it. Importing both would inflate income and
+  /// expenses by the same amount, so the positive line is dropped when its
+  /// partner exists.
+  static void _mergeCreditTopUpPairs(
+    List<_PlannedEntry> entries,
+    CsvImportMapping mapping,
+  ) {
+    final externalColumn = mapping.externalIdColumn;
+    if (externalColumn == null) return;
+
+    final groups = <String, List<_PlannedEntry>>{};
+    for (final entry in entries) {
+      final id = entry.row[externalColumn]?.trim() ?? '';
+      if (id.isEmpty) continue;
+      groups.putIfAbsent(id, () => []).add(entry);
+    }
+
+    int merged = 0;
+    for (final group in groups.values) {
+      if (group.length < 2) continue;
+      // Only merge when the credit line is paired with money actually leaving.
+      final hasOutgoing = group.any((e) => e.value < 0);
+      if (!hasOutgoing) continue;
+      for (final entry in group) {
+        if (entry.kind == CsvMovementKind.creditTopUp) {
+          entry.kind = CsvMovementKind.ignored;
+          merged++;
+        }
+      }
+    }
+    if (merged > 0) {
+      _logger.info('Merged $merged credit-card top-up line(s) into their pair');
+    }
+  }
+
+  static CsvPlannedMovement _buildMovement(
+    _PlannedEntry entry,
+    CsvImportMapping mapping,
+  ) {
+    final kind = entry.kind;
+    final tags = _splitTags(
+      mapping.tagsColumn == null ? null : entry.row[mapping.tagsColumn],
+    ).toSet();
+
+    String? categoryName;
+    if (!kind.isTransfer) {
+      categoryName = _categoryName(entry.row, mapping, kind);
+    }
+
+    // Wallet written in the file (if mapped) is the one holding the record.
+    final rowWallet = mapping.walletColumn == null
+        ? null
+        : _nullIfEmpty(entry.row[mapping.walletColumn]);
+
+    String? sourceWallet;
+    String? destinationWallet;
+    switch (kind) {
+      case CsvMovementKind.investment:
+        // Account → investment wallet.
+        sourceWallet = rowWallet;
+        destinationWallet = mapping.investmentWalletName;
+        break;
+      case CsvMovementKind.redemption:
+        // Investment wallet → account (default wallet when no column).
+        sourceWallet = mapping.investmentWalletName;
+        destinationWallet = rowWallet;
+        break;
+      case CsvMovementKind.cardPayment:
+        // Account → credit card wallet.
+        sourceWallet = rowWallet;
+        destinationWallet = mapping.cardWalletName;
+        break;
+      default:
+        sourceWallet = rowWallet;
+    }
+
+    if (mapping.profile == CsvStatementProfile.cardInvoice &&
+        !kind.isTransfer) {
+      // Charges and refunds belong to the card wallet, so the account balance
+      // is only affected by the invoice payment.
+      sourceWallet = mapping.cardWalletName;
+    }
+
+    return CsvPlannedMovement(
+      kind: kind,
+      amount: entry.value.abs(),
+      dateMs: entry.dateMs,
+      title: entry.title(mapping),
+      description: entry.description(mapping),
+      categoryName: categoryName,
+      sourceWalletName: sourceWallet,
+      destinationWalletName: destinationWallet,
+      tags: tags,
+    );
+  }
+
+  /// Category for an expense/income line: the CSV column when it carries a
+  /// name, otherwise a name derived from the movement kind.
+  static String _categoryName(
+    Map<String, String> row,
+    CsvImportMapping mapping,
+    CsvMovementKind kind,
+  ) {
+    final column = mapping.categoryColumn;
+    final raw = column == null ? null : row[column]?.trim();
+    if (raw != null && raw.isNotEmpty) return raw;
+
+    if (!mapping.profile.derivesCategories) {
+      // Preserve the historical behaviour of a plain spreadsheet.
+      return 'Uncategorized';
+    }
+    return kind == CsvMovementKind.expense
+        ? 'Expenses'.i18n
+        : 'Income'.i18n;
+  }
+
+  /// Joins the title and description columns, the text the classifier reads.
+  static String _transactionText(
+    Map<String, String> row,
+    CsvImportMapping mapping,
+  ) {
+    final parts = <String>[];
+    for (final column in [mapping.titleColumn, mapping.descriptionColumn]) {
+      final value = column == null ? null : row[column]?.trim();
+      if (value != null && value.isNotEmpty) parts.add(value);
+    }
+    return parts.join(' ');
+  }
+
+  static String? _nullIfEmpty(String? value) {
+    final trimmed = value?.trim();
+    return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  // ---------------------------------------------------------------------------
   // Preview
   // ---------------------------------------------------------------------------
 
@@ -490,57 +777,44 @@ class CsvImportService {
   ) {
     _logger.info('Building preview: ${rows.length} rows');
 
-    int parsable = 0;
-    int unparseable = 0;
+    final movements = planMovements(rows, mapping);
+
     final categories = <String>{};
     final tags = <String>{};
     final wallets = <String>{};
+    final kindCounts = <CsvMovementKind, int>{};
     int? earliestMs;
     int? latestMs;
+    int ignored = 0;
 
     Record? sampleRecord;
     Map<String, String>? sampleCsvRow;
 
-    for (int i = 0; i < rows.length; i++) {
-      final row = rows[i];
-      final value = parseMoney(row[mapping.valueColumn]);
-      final dateMs = parseToMs(row[mapping.datetimeColumn]);
-      final cat = row[mapping.categoryColumn] ?? 'Uncategorized';
+    for (final movement in movements) {
+      kindCounts[movement.kind] = (kindCounts[movement.kind] ?? 0) + 1;
 
-      if (value != null && dateMs != null) {
-        parsable++;
-        categories.add(cat);
+      if (movement.kind == CsvMovementKind.ignored) {
+        ignored++;
+        continue;
+      }
 
-        if (earliestMs == null || dateMs < earliestMs) earliestMs = dateMs;
-        if (latestMs == null || dateMs > latestMs) latestMs = dateMs;
+      if (movement.categoryName != null) categories.add(movement.categoryName!);
+      tags.addAll(movement.tags);
+      for (final wallet
+          in [movement.sourceWalletName, movement.destinationWalletName]) {
+        if (wallet != null) wallets.add(wallet);
+      }
 
-        if (mapping.tagsColumn != null) {
-          final raw = row[mapping.tagsColumn];
-          if (raw != null && raw.isNotEmpty) {
-            final parsed = _splitTags(raw);
-            _logger.debug('Row $i: tags "$raw" → ${parsed.length} tag(s)');
-            for (final t in parsed) {
-              tags.add(t);
-            }
-          }
-        }
+      if (earliestMs == null || movement.dateMs < earliestMs) {
+        earliestMs = movement.dateMs;
+      }
+      if (latestMs == null || movement.dateMs > latestMs) {
+        latestMs = movement.dateMs;
+      }
 
-        if (mapping.walletColumn != null) {
-          final w = row[mapping.walletColumn];
-          if (w != null && w.trim().isNotEmpty) {
-            wallets.add(w.trim());
-          }
-        }
-
-        // Keep first parsable row as sample
-        sampleCsvRow ??= Map.from(row);
-        if (sampleRecord == null) {
-          sampleRecord = rowToRecord(row, mapping);
-          _logger.debug('Row $i selected as preview sample');
-        }
-      } else {
-        unparseable++;
-        _logger.debug('Row $i: unparseable (value=$value, date=$dateMs)');
+      if (sampleRecord == null) {
+        sampleRecord = buildRecordFromMovement(movement);
+        sampleCsvRow = _sourceRowOf(movement, rows, mapping);
       }
     }
 
@@ -550,19 +824,25 @@ class CsvImportService {
         'Amount and Date/Time columns must be mapped for records to be imported.',
       );
     }
+    final unparseable = rows.length - movements.length;
     if (unparseable > 0) {
       warnings.add(
         '$unparseable row(s) could not be parsed and will be skipped.',
       );
     }
-    if (parsable == 0) {
+    if (ignored > 0) {
+      warnings.add(
+        '$ignored row(s) will be skipped (movements that would count the same money twice).',
+      );
+    }
+    if (movements.isEmpty) {
       warnings.add('No records can be imported with the current mapping.');
     }
 
     final preview = CsvImportPreview(
       sampleRecord: sampleRecord,
       sampleCsvRow: sampleCsvRow,
-      totalParsableRows: parsable,
+      totalParsableRows: movements.length - ignored,
       unparseableRows: unparseable,
       uniqueCategories: categories.toList()..sort(),
       uniqueTags: tags.toList()..sort(),
@@ -574,13 +854,31 @@ class CsvImportService {
           ? DateTime.fromMillisecondsSinceEpoch(latestMs, isUtc: true)
           : null,
       warnings: warnings,
+      kindCounts: kindCounts,
     );
     _logger.info(
-      'Preview: $parsable parsable, $unparseable unparseable, '
-      '${categories.length} categories, ${tags.length} tags, '
+      'Preview: ${preview.totalParsableRows} parsable, $unparseable unparseable, '
+      '$ignored ignored, ${categories.length} categories, ${tags.length} tags, '
       '${wallets.length} wallets, ${warnings.length} warnings',
     );
     return preview;
+  }
+
+  /// Best-effort lookup of the original CSV row for a planned movement, used
+  /// by the mapping screen to show the source line next to the parsed record.
+  static Map<String, String>? _sourceRowOf(
+    CsvPlannedMovement movement,
+    List<Map<String, String>> rows,
+    CsvImportMapping mapping,
+  ) {
+    for (final row in rows) {
+      if (parseMoney(row[mapping.valueColumn])?.abs() != movement.amount) {
+        continue;
+      }
+      if (parseToMs(row[mapping.datetimeColumn]) != movement.dateMs) continue;
+      return Map.from(row);
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -589,6 +887,9 @@ class CsvImportService {
 
   /// Imports records from the parsed CSV rows into the database.
   ///
+  ///  - Rows are interpreted with [planMovements]: expenses and income become
+  ///    regular records, while investments, redemptions and card bill payments
+  ///    become transfers between wallets.
   ///  - Categories are inserted with [ElementAlreadyExists] catch.
   ///  - Records use [DatabaseInterface.addRecordsInBatchNoDuplicateCheck], so
   ///    every CSV row is imported as-is, unlike
@@ -604,48 +905,40 @@ class CsvImportService {
     final db = database ?? ServiceConfig.database;
     _logger.info('Starting CSV import: ${rows.length} rows');
     _logger.debug(
-      'Mapping: value=${mapping.valueColumn}, datetime=${mapping.datetimeColumn}, '
-      'category=${mapping.categoryColumn}, wallet=${mapping.walletColumn}',
+      'Mapping: profile=${mapping.profile.name}, value=${mapping.valueColumn}, '
+      'datetime=${mapping.datetimeColumn}, category=${mapping.categoryColumn}, '
+      'wallet=${mapping.walletColumn}, externalId=${mapping.externalIdColumn}, '
+      'card=${mapping.cardWalletName}, investment=${mapping.investmentWalletName}',
     );
 
-    // 1. Collect unique categories
-    final categoryMap = <String, Map<String, dynamic>>{};
-    for (final row in rows) {
-      final val = parseMoney(row[mapping.valueColumn]);
-      if (val == null) continue;
-      final dateMs = parseToMs(row[mapping.datetimeColumn]);
-      if (dateMs == null) continue;
+    final allMovements = planMovements(rows, mapping);
+    final movements = allMovements
+        .where((m) => m.kind != CsvMovementKind.ignored)
+        .toList();
+    final skippedErrors = rows.length - allMovements.length;
 
-      final catName = row[mapping.categoryColumn] ?? 'Uncategorized';
-      final catType = val < 0 ? CategoryType.expense : CategoryType.income;
-      final catKey = '$catName|${catType.index}';
-
-      if (!categoryMap.containsKey(catKey)) {
-        final color = _randomColor();
-        categoryMap[catKey] = {
-          'name': catName,
-          'category_type': catType.index,
-          'last_used': dateMs,
-          'record_count': 0,
-          'color': color,
-          'is_archived': 0,
-          'sort_order': categoryMap.length,
-          'icon': 63, // default question mark icon
-        };
+    // 1. Collect unique categories (transfers have none).
+    final categoryMap = <String, Category>{};
+    for (final movement in movements) {
+      final name = movement.categoryName;
+      if (movement.isTransfer || name == null || name.isEmpty) continue;
+      final key = '$name|${movement.categoryType.index}';
+      final existing = categoryMap[key];
+      final date = DateTime.fromMillisecondsSinceEpoch(
+        movement.dateMs,
+        isUtc: true,
+      );
+      if (existing == null) {
+        categoryMap[key] = Category(name, categoryType: movement.categoryType)
+          ..lastUsed = date;
+      } else if (existing.lastUsed == null || date.isBefore(existing.lastUsed!)) {
+        existing.lastUsed = date;
       }
     }
 
     // 2. Insert categories (skip duplicates)
     int categoriesInserted = 0;
-    for (final entry in categoryMap.entries) {
-      final cat = Category(
-        entry.value['name'],
-        categoryType: CategoryType.values[entry.value['category_type']],
-      );
-      cat.lastUsed = DateTime.fromMillisecondsSinceEpoch(
-        entry.value['last_used'],
-        isUtc: true,
-      );
+    for (final cat in categoryMap.values) {
       try {
         await db.addCategory(cat);
         categoriesInserted++;
@@ -660,86 +953,68 @@ class CsvImportService {
     _logger.info(
       'Categories: $categoriesInserted new / ${categoryMap.length - categoriesInserted} existing',
     );
-    _logger.debug('Category map has ${categoryMap.length} unique entries');
     onProgress?.call(0.15);
 
-    // 3. Build records (only parsable rows)
+    // 3. Build records, resolving wallets lazily by name.
     final records = <Record>[];
-    int skippedErrors = 0;
-
-    // Resolve wallets lazily — cache by name to avoid repeated DB calls
     final walletCache = <String, Wallet>{};
-      final defaultWallet = await db.getDefaultWalletForProfile(
-          ProfileService.instance.activeProfileId);
+    final defaultWallet = await db.getDefaultWalletForProfile(
+      ProfileService.instance.activeProfileId,
+    );
 
-    for (int i = 0; i < rows.length; i++) {
-      final row = rows[i];
-      final value = parseMoney(row[mapping.valueColumn]);
-      final dateMs = parseToMs(row[mapping.datetimeColumn]);
-
-      if (value == null || dateMs == null) {
-        skippedErrors++;
-        _logger.debug('Row $i: skipped (value=$value, date=$dateMs)');
-        continue;
+    Future<int?> resolveWallet(String? name) async {
+      final trimmed = name?.trim();
+      if (trimmed == null || trimmed.isEmpty) return defaultWallet?.id;
+      if (!walletCache.containsKey(trimmed)) {
+        _logger.debug('Resolving wallet "$trimmed"');
+        walletCache[trimmed] = await _getOrCreateWallet(trimmed, db);
       }
+      return walletCache[trimmed]!.id;
+    }
 
-      int? walletId;
-      if (mapping.walletColumn != null) {
-        final walletName = row[mapping.walletColumn]?.trim() ?? '';
-        if (walletName.isEmpty) {
-          walletId = defaultWallet?.id;
-          _logger.debug(
-            'Row $i: wallet column mapped but empty → default wallet ID $walletId',
-          );
-        } else {
-          if (!walletCache.containsKey(walletName)) {
-            _logger.debug('Row $i: resolving wallet "$walletName"');
-            walletCache[walletName] = await _getOrCreateWallet(walletName, db);
-          }
-          walletId = walletCache[walletName]!.id;
-          _logger.debug('Row $i: wallet "$walletName" → ID $walletId');
-        }
-      } else {
-        walletId = defaultWallet?.id;
-        _logger.debug(
-          'Row $i: no wallet column mapped → default wallet ID $walletId',
-        );
-      }
-
-      final record = rowToRecord(row, mapping, walletId: walletId);
-      records.add(record);
+    for (int i = 0; i < movements.length; i++) {
+      final movement = movements[i];
+      final sourceId = await resolveWallet(movement.sourceWalletName);
+      final destinationId = movement.isTransfer
+          ? await resolveWallet(movement.destinationWalletName)
+          : null;
+      records.add(buildRecordFromMovement(
+        movement,
+        walletId: sourceId,
+        transferWalletId: destinationId,
+      ));
 
       // Report progress every 50 rows during record building.
       if (i > 0 && i % 50 == 0) {
-        onProgress?.call(0.15 + 0.65 * (i / rows.length));
+        onProgress?.call(0.15 + 0.65 * (i / movements.length));
       }
     }
     _logger.info(
-      'Built ${records.length} records ($skippedErrors parse errors)',
+      'Built ${records.length} records ($skippedErrors parse errors, '
+      '${allMovements.length - movements.length} ignored lines)',
     );
     onProgress?.call(0.80);
-
-    final totalBeforeBatch = records.length;
 
     // 4. Insert records — uses addRecordsInBatchNoDuplicateCheck so every CSV
     //    row is imported as a distinct transaction.  The original duplicate
     //    detection (INSERT OR IGNORE) was too aggressive for CSV imports,
     //    flagging same-day same-amount transactions as duplicates even when
     //    their descriptions differed.
-    _logger.info('Inserting $totalBeforeBatch records...');
+    _logger.info('Inserting ${records.length} records...');
     await db.addRecordsInBatchNoDuplicateCheck(records);
     onProgress?.call(0.95);
 
     // 5. Report results.  Since no deduplication is performed all parsable
     //    records are imported, so the duplicate count is always 0.
     _logger.info(
-      'Import complete: $totalBeforeBatch inserted, '
+      'Import complete: ${records.length} inserted, '
       '$skippedErrors parse errors, '
+      '$categoriesInserted new categories, '
       'total records in DB now: ${(await db.getAllRecords()).length}',
     );
 
     return CsvImportResult(
-      imported: totalBeforeBatch,
+      imported: records.length,
       skippedDuplicates: 0,
       skippedErrors: skippedErrors,
       totalRows: rows.length,
@@ -751,14 +1026,24 @@ class CsvImportService {
   // ---------------------------------------------------------------------------
 
   /// Converts a parsed CSV row to a [Record] using the given mapping.
+  ///
+  /// Applies the statement/invoice rules, so a card purchase gets a negative
+  /// value and an investment becomes a transfer. Rows that cannot be parsed
+  /// fall back to a plain record (zero value, `Uncategorized`) to keep the
+  /// mapping screen preview always showing something.
   static Record rowToRecord(
     Map<String, String> row,
     CsvImportMapping mapping, {
     int? walletId,
   }) {
+    final usable = planMovements([row], mapping)
+        .where((m) => m.kind != CsvMovementKind.ignored);
+    if (usable.isNotEmpty) {
+      return buildRecordFromMovement(usable.first, walletId: walletId);
+    }
+
     final value = parseMoney(row[mapping.valueColumn]) ?? 0.0;
-    final dateMs =
-        parseToMs(row[mapping.datetimeColumn]) ??
+    final dateMs = parseToMs(row[mapping.datetimeColumn]) ??
         DateTime.now().toUtc().millisecondsSinceEpoch;
     final utcDateTime = DateTime.fromMillisecondsSinceEpoch(
       dateMs,
@@ -767,24 +1052,70 @@ class CsvImportService {
     final catName = row[mapping.categoryColumn] ?? 'Uncategorized';
     final catType = value < 0 ? CategoryType.expense : CategoryType.income;
 
-    final category = Category(catName, categoryType: catType);
-    final tags = _splitTags(row[mapping.tagsColumn]);
-
     _logger.debug(
-      'rowToRecord: value=$value, date=${utcDateTime.toIso8601String()}, '
-      'category="$catName", tags=$tags, walletId=$walletId, '
-      'title="${row[mapping.titleColumn] ?? ""}"',
+      'rowToRecord: fallback for unparseable row (value=$value, '
+      'date=${utcDateTime.toIso8601String()}, category="$catName")',
     );
 
     return Record(
       value,
       row[mapping.titleColumn] ?? '',
-      category,
+      Category(catName, categoryType: catType),
       utcDateTime,
       description: row[mapping.descriptionColumn],
       timeZoneName: ServiceConfig.localTimezone,
       walletId: walletId,
-      tags: tags.toSet(),
+      tags: _splitTags(row[mapping.tagsColumn]).toSet(),
+    );
+  }
+
+  /// Builds the [Record] that will be stored for a planned movement.
+  ///
+  /// Transfers keep a null category: they move money between the user's own
+  /// wallets and must not be counted as income or expenses.
+  static Record buildRecordFromMovement(
+    CsvPlannedMovement movement, {
+    int? walletId,
+    int? transferWalletId,
+  }) {
+    final date = DateTime.fromMillisecondsSinceEpoch(
+      movement.dateMs,
+      isUtc: true,
+    );
+
+    _logger.debug(
+      'buildRecord: kind=${movement.kind.name}, amount=${movement.amount}, '
+      'date=${date.toIso8601String()}, title="${movement.title}", '
+      'category=${movement.categoryName}, walletId=$walletId, '
+      'transferWalletId=$transferWalletId',
+    );
+
+    if (movement.isTransfer) {
+      return Record(
+        -movement.amount.abs(),
+        movement.title,
+        null,
+        date,
+        description: movement.description,
+        timeZoneName: ServiceConfig.localTimezone,
+        walletId: walletId,
+        transferWalletId: transferWalletId,
+        tags: movement.tags,
+      );
+    }
+
+    return Record(
+      movement.signedAmount,
+      movement.title,
+      Category(
+        movement.categoryName ?? 'Uncategorized',
+        categoryType: movement.categoryType,
+      ),
+      date,
+      description: movement.description,
+      timeZoneName: ServiceConfig.localTimezone,
+      walletId: walletId,
+      tags: movement.tags,
     );
   }
 
@@ -796,12 +1127,6 @@ class CsvImportService {
         .map((t) => t.trim())
         .where((t) => t.isNotEmpty)
         .toList();
-  }
-
-  /// Generates a random category color matching `scripts/oinkoin_from_csv_importer.py`.
-  static String _randomColor() {
-    final rng = Random();
-    return '255:${rng.nextInt(205) + 50}:${rng.nextInt(205) + 50}:${rng.nextInt(205) + 50}';
   }
 
   /// Returns an existing wallet by name (case-insensitive), or creates a new
@@ -855,4 +1180,46 @@ class _FmtGroup {
   final String char;
   final int len;
   const _FmtGroup(this.char, this.len);
+}
+
+/// A parsed row before it becomes a [CsvPlannedMovement].
+///
+/// [kind] is mutable because the credit-card top-up merge downgrades an entry
+/// to [CsvMovementKind.ignored] after seeing its pair.
+class _PlannedEntry {
+  final Map<String, String> row;
+  final int rowIndex;
+  final double value;
+  final int dateMs;
+  final String text;
+  CsvMovementKind kind;
+
+  _PlannedEntry({
+    required this.row,
+    required this.rowIndex,
+    required this.value,
+    required this.dateMs,
+    required this.text,
+    required this.kind,
+  });
+
+  String _columnValue(CsvImportMapping mapping, String? column) {
+    if (column == null) return '';
+    return row[column]?.trim() ?? '';
+  }
+
+  /// Record title: the title column, falling back to the description so a
+  /// statement (which has no title column) keeps its text.
+  String title(CsvImportMapping mapping) {
+    final fromTitle = _columnValue(mapping, mapping.titleColumn);
+    if (fromTitle.isNotEmpty) return fromTitle;
+    return _columnValue(mapping, mapping.descriptionColumn);
+  }
+
+  /// Description, unless it is the same text already used as the title.
+  String? description(CsvImportMapping mapping) {
+    final value = _columnValue(mapping, mapping.descriptionColumn);
+    if (value.isEmpty || value == title(mapping)) return null;
+    return value;
+  }
 }

@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 import 'package:piggybank/i18n.dart';
 import 'package:piggybank/models/csv_import_mapping.dart';
 import 'package:piggybank/services/csv_import_service.dart';
+import 'package:piggybank/services/csv_statement_classifier.dart';
 import 'package:piggybank/services/logger.dart';
 
 /// Third and final screen of the CSV import flow.
@@ -225,10 +226,91 @@ class _CsvImportSummaryScreenState extends State<CsvImportSummaryScreen> {
               value: dateRangeStr,
               theme: theme,
             ),
+            if (p.kindCounts.isNotEmpty &&
+                widget.mapping.profile.derivesCategories) ...[
+              const Divider(height: 24),
+              Text(
+                'What will be imported'.i18n,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              ..._kindRows(theme),
+            ],
           ],
         ),
       ),
     );
+  }
+
+  /// One row per movement kind present in the file, so the user sees that
+  /// investments are transfers and not expenses before confirming.
+  List<Widget> _kindRows(ThemeData theme) {
+    final counts = widget.preview.kindCounts;
+    final ordered = [
+      CsvMovementKind.expense,
+      CsvMovementKind.income,
+      CsvMovementKind.refund,
+      CsvMovementKind.investment,
+      CsvMovementKind.redemption,
+      CsvMovementKind.cardPayment,
+      CsvMovementKind.creditTopUp,
+      CsvMovementKind.ignored,
+    ];
+
+    return ordered.where((k) => (counts[k] ?? 0) > 0).map((kind) {
+      final isIgnored = kind == CsvMovementKind.ignored;
+      return _summaryRow(
+        icon: _kindIcon(kind),
+        label: _kindLabel(kind),
+        value: '${counts[kind]}',
+        valueColor: isIgnored ? theme.colorScheme.onSurfaceVariant : null,
+        theme: theme,
+      );
+    }).toList();
+  }
+
+  String _kindLabel(CsvMovementKind kind) {
+    switch (kind) {
+      case CsvMovementKind.expense:
+        return 'Expenses'.i18n;
+      case CsvMovementKind.income:
+        return 'Income'.i18n;
+      case CsvMovementKind.refund:
+        return 'Refunds'.i18n;
+      case CsvMovementKind.investment:
+        return 'Investments'.i18n;
+      case CsvMovementKind.redemption:
+        return 'Redemptions'.i18n;
+      case CsvMovementKind.cardPayment:
+        return 'Card payment'.i18n;
+      case CsvMovementKind.creditTopUp:
+        return 'Credit top-up'.i18n;
+      case CsvMovementKind.ignored:
+        return 'Skipped rows'.i18n;
+    }
+  }
+
+  IconData _kindIcon(CsvMovementKind kind) {
+    switch (kind) {
+      case CsvMovementKind.expense:
+        return Icons.trending_down;
+      case CsvMovementKind.income:
+        return Icons.trending_up;
+      case CsvMovementKind.refund:
+        return Icons.undo;
+      case CsvMovementKind.investment:
+        return Icons.savings;
+      case CsvMovementKind.redemption:
+        return Icons.savings_outlined;
+      case CsvMovementKind.cardPayment:
+        return Icons.credit_card;
+      case CsvMovementKind.creditTopUp:
+        return Icons.add_card;
+      case CsvMovementKind.ignored:
+        return Icons.block;
+    }
   }
 
   Widget _summaryRow({

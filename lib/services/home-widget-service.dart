@@ -17,6 +17,7 @@ import 'package:piggybank/services/profile-service.dart';
 import 'package:piggybank/services/service-config.dart';
 import 'package:piggybank/settings/constants/preferences-keys.dart';
 import 'package:piggybank/style.dart';
+import 'package:piggybank/theme/atena-palette.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Android home screen widgets (overview, income, expenses, balance, and
@@ -93,9 +94,11 @@ class HomeWidgetService {
   }
 
   /// Balance color when amount colorization is disabled: green when
-  /// positive, red when negative.
-  static Color _balanceFallback(double total) =>
-      total >= 0 ? Colors.green : Colors.red;
+  /// positive, red when negative (Atena semantic colors).
+  static Color _balanceFallback(double total, Brightness brightness) =>
+      total >= 0
+          ? AtenaPalette.greenFor(brightness)
+          : AtenaPalette.redFor(brightness);
 
   static Future<void> _refreshTotals(    bool dark,
     List<Record?> records,
@@ -135,12 +138,16 @@ class HomeWidgetService {
     await save(
         'oinkoin_overview_balance', text(balanceRecords, isBalance: true));
     await save('oinkoin_overview_income_color',
-        (getAmountColor(incomeTotal, brightness) ?? Colors.green).toARGB32());
+        (getAmountColor(incomeTotal, brightness) ??
+                AtenaPalette.greenFor(brightness))
+            .toARGB32());
     await save('oinkoin_overview_expenses_color',
-        (getAmountColor(expenseTotal, brightness) ?? Colors.red).toARGB32());
+        (getAmountColor(expenseTotal, brightness) ??
+                AtenaPalette.redFor(brightness))
+            .toARGB32());
     await save('oinkoin_overview_balance_color',
         (getAmountColor(balanceResult.total, brightness) ??
-                _balanceFallback(balanceResult.total))
+                _balanceFallback(balanceResult.total, brightness))
             .toARGB32());
     final balanceSeries = dailySeries(balanceRecords,
         isBalance: true, walletCurrencyMap: walletCurrencyMap);
@@ -149,7 +156,7 @@ class HomeWidgetService {
         prefix: 'oinkoin_overview',
         values: balanceSeries,
         color: getAmountColor(balanceResult.total, brightness) ??
-            _balanceFallback(balanceResult.total),
+            _balanceFallback(balanceResult.total, brightness),
       );
       if (overviewSpark != null) {
         await save('oinkoin_overview_spark', overviewSpark);
@@ -181,7 +188,7 @@ class HomeWidgetService {
       label: "Balance".i18n,
       amount: text(balanceRecords, isBalance: true),
       color: getAmountColor(balanceResult.total, brightness) ??
-          _balanceFallback(balanceResult.total),
+          _balanceFallback(balanceResult.total, brightness),
       sparkline: dailySeries(balanceRecords,
           isBalance: true, walletCurrencyMap: walletCurrencyMap),
     );
